@@ -1,172 +1,141 @@
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
 #define ENCA 2
 #define ENCB 3
-#define ENA 10
-#define IN1 9
-#define IN2 8
-#define ENB 5
-#define IN3 7
-#define IN4 6
+#define ENA  10
+#define IN1  9
+#define IN2  8
+#define ENB  5
+#define IN3  7
+#define IN4  6
 
-volatile long pos = 0;
-
-#define WHEEL_DIAMETER_CM 5.0
-#define ENCODER_PPR 400
-#define WHEELBASE_CM 16
-
-// PID constants
-float Kp = 2.0, Ki = 0, Kd = 0.8;
-float error = 0, lastError = 0, integral = 0;
-
-// button
-#define START_BUTTON 13
+#define SWITCHY 13        
 bool runEnabled = false;
-unsigned long buttonPressTime = 0;
-const unsigned long debounceTime = 50;
+unsigned long blockTime = 0;
+const unsigned long debounceTime = 100;
 
-void readEncoder() {
-  int b = digitalRead(ENCB);
-  if (b > 0) pos++;
-  else pos--;
+volatile long encoderPos = 0;
+volatile uint8_t lastState = 0;
+
+const int baseSpeed = 120;
+
+// gyroscope!! (IMU)
+Adafruit_MPU6050 mpu;
+float heading = 0.0;
+float gyroZ_offset = 0.105;
+
+// wheel
+const float WheelR = 2.54;
+const float Wheelbase = 16;
+const float TICKS_PER_REV = 400.0;
+const float cm_per_tick = (2.0 * PI * WheelR) / TICKS_PER_REV;
+
+
+// filter
+const float alpha = 0.99;
+
+// PID
+float kp = 1.0;
+float ki = 0.2;
+float herror_sum = 0;
+
+
+unsigned long lastTime = 0;
+
+void ISR_encoder() {
+  uint8_t a = digitalRead(ENCA);
+  uint8_t b = digitalRead(ENCB);
+  uint8_t state = (a << 1) | b;
+
+  if ((lastState == 0b00 && state == 0b01) ||
+      (lastState == 0b01 && state == 0b11) ||
+      (lastState == 0b11 && state == 0b10) ||
+      (lastState == 0b10 && state == 0b00))
+    encoderPos++;
+  else
+    encoderPos--;
+
+  lastState = state;
 }
 
-long cmToPulses(float cm) {
-  return (long)(cm * (ENCODER_PPR / (PI * WHEEL_DIAMETER_CM)));
-}
 
-void stopMotors() {
-  analogWrite(ENA, 0);
-  analogWrite(ENB, 0);
-  digitalWrite(IN1, LOW);
+void setMotor(int leftPWM, int rightPWM) {
+  leftPWM  = constrain(leftPWM,  0, 255);
+  rightPWM = constrain(rightPWM, 0, 255);
+
+  digitalWrite(IN1, HIGH);
   digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW);
+  digitalWrite(IN3, HIGH);
   digitalWrite(IN4, LOW);
+
+  analogWrite(ENA, leftPWM);
+  analogWrite(ENB, rightPWM);
 }
 
-// left!
-void turnLeft(float turnAngle) {
-  pos = 0;
-  float arcLength = PI * WHEELBASE_CM * turnAngle / 360.0;
-  long target = cmToPulses(arcLength);
+
+void run(float targetDistance) {
+  long lastEnc = 0;
+  float TS = 0;
+  float TH_enc = 0;
+  float targetH = 0;
+
+  herror_sum = 0;
+  heading = 0;
+
+  noInterrupts();
+  encoderPos = 0;
+  interrupts();
+
+  lastTime = micros();
 
   while (true) {
-    error = target - pos;
-    integral += error;
-    float derivative = error - lastError;
-    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
+    long curEnc;
+    noInterrupts();
+    curEnc = encoderPos;
+    interrupts();
 
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, HIGH);
-    digitalWrite(IN3, HIGH);
-    digitalWrite(IN4, LOW);
+    long dTicks = curEnc - lastEnc;
+    lastEnc = curEnc;
 
-    analogWrite(ENA, output);
-    analogWrite(ENB, output);
+    float dS = dTicks *cm_per_tick;
+    TS += dS;
 
-    lastError = error;
-    if (abs(error) < 5) {
-      stopMotors();
-      delay(500);
-      Serial.println("Turn complete!");
-      break;
+    unsigned long now = micros();
+    float dt = (now - lastTime) * 1e-6;
+    lastTime = now;
+    if (dt < 0.001) dt = 0.001;
+    if (dt > 0.05) dt = 0.05;
+
+    sensors_event_t a, g, temp;
+    mpu.getEvent(&a, &g, &temp);
+    heading += (g.gyro.z - gyroZ_offset) * dt;
+
+    float TH = alpha * heading + (1 - alpha) * TH_enc;
+
+    // heading PID
+    float error = targetH - TH;
+    herror_sum += error * dt;
+    float correction = kp * error + ki * herror_sum;
+
+    setMotor(baseSpeed - correction, baseSpeed + correction);
+
+    if (TS >= targetDistance) {
+      setMotor(0, 0);
+      Serial.println("STOP");
+      return;
     }
   }
 }
 
-// right!
-void turnRight(float turnAngle) {
-  pos = 0;
-  float arcLength = PI * WHEELBASE_CM * turnAngle / 360.0;
-  long target = cmToPulses(arcLength);
-
-  while (true) {
-    error = target + pos;
-    integral += error;
-    float derivative = error - lastError;
-    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
-
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, HIGH);
-
-    analogWrite(ENA, output);
-    analogWrite(ENB, output);
-
-    lastError = error;
-    if (abs(error) < 5) {
-      stopMotors();
-      delay(500);
-      Serial.println("Turn complete!");
-      break;
-    }
-  }
-}
-
-// back!
-void backwardT(float TargetD) {
-  pos = 0;
-  long target = cmToPulses(TargetD);
-
-  while (true) {
-    error = target - pos;
-    integral += error;
-    float derivative = error - lastError;
-    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
-
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-    digitalWrite(IN3, HIGH);
-    digitalWrite(IN4, LOW);
-
-    analogWrite(ENA, output);
-    analogWrite(ENB, output);
-
-    lastError = error;
-    if (abs(error) < 5) {
-      stopMotors();
-      delay(500);
-      Serial.println("Reached backward distance!");
-      break;
-    }
-  }
-}
-
-// forward!
-void forwardT(float TargetD) {
-  pos = 0;
-  long target = cmToPulses(TargetD);
-
-  while (true) {
-    error = target + pos;
-    integral += error;
-    float derivative = error - lastError;
-    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
-
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, HIGH);
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, HIGH);
-
-    analogWrite(ENA, output);
-    analogWrite(ENB, output);
-
-    lastError = error;
-    if (abs(error) < 5) {
-      stopMotors();
-      delay(500);
-      Serial.println("Reached forward distance!");
-      break;
-    }
-  }
-}
 
 
 void setup() {
   Serial.begin(9600);
-
+  Wire.begin();
   pinMode(ENCA, INPUT_PULLUP);
   pinMode(ENCB, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(ENCA), readEncoder, RISING);
 
   pinMode(ENA, OUTPUT);
   pinMode(IN1, OUTPUT);
@@ -175,34 +144,40 @@ void setup() {
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
 
-  // Button
-  pinMode(START_BUTTON, INPUT_PULLUP);
+  pinMode(SWITCHY, INPUT_PULLUP);
+  Serial.println("switchy?!");
 
-  stopMotors();
-  Serial.println("Waiting for button press...");
+  if (!mpu.begin()) {
+    Serial.println("MPU not found");
+    while (1);
+  }
+
+  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+
+  lastState = (digitalRead(ENCA) << 1) | digitalRead(ENCB);
+
+  attachInterrupt(digitalPinToInterrupt(ENCA), ISR_encoder, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENCB), ISR_encoder, CHANGE);
+
+  Serial.println("Ready");
 }
 
-
 void loop() {
-
-// waiting for press
-    if (digitalRead(START_BUTTON) == LOW) {  // button pressed
-      if (buttonPressTime == 0) buttonPressTime = millis();
-
-      if (millis() - buttonPressTime >= debounceTime) {
+  if (!runEnabled) {
+    if (digitalRead(SWITCHY) == LOW) {  
+      if (blockTime == 0) blockTime = millis();
+      if (millis() - blockTime >= debounceTime) {
         runEnabled = true;
-        Serial.println("Button pressed! Running robot.");
+        Serial.println("Switch triggered! ASTRID THROWING AN AXE!");
       }
     } else {
-      buttonPressTime = 0;
+      blockTime = 0;   
     }
-    return;
+    return;   
   }
 
-// sequence
-  forwardT(150);
-
-  while (true) {
-    stopMotors();
-  }
+  delay(500);
+  run(15);
 }
