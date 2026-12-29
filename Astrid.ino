@@ -1,8 +1,4 @@
-#include <Arduino.h>
-#include <math.h>
-
-// pins
-#define ENCA 2 
+#define ENCA 2
 #define ENCB 3
 #define ENA 10
 #define IN1 9
@@ -15,37 +11,26 @@ volatile long pos = 0;
 
 #define WHEEL_DIAMETER_CM 5.0
 #define ENCODER_PPR 400
-#define TURN_ANGLE_DEG 90
-#define WHEELBASE_CM 15.58
+#define WHEELBASE_CM 16
 
 // PID constants
-float Kp = 2.0, Ki = 0.0, Kd = 0.8;
+float Kp = 2.0, Ki = 0, Kd = 0.8;
 float error = 0, lastError = 0, integral = 0;
 
 // button
 #define START_BUTTON 13
 bool runEnabled = false;
 unsigned long buttonPressTime = 0;
-const unsigned long debounceTime = 50; // ms
-
+const unsigned long debounceTime = 50;
 
 void readEncoder() {
-  static unsigned long lastTime = 0;
-  unsigned long now = micros();
-
-  // ignore pulses suspiciously close together..
-  if (now - lastTime < 250) return;
-  lastTime = now;
-
   int b = digitalRead(ENCB);
-  if (b == HIGH) pos++;
+  if (b > 0) pos++;
   else pos--;
 }
 
-
 long cmToPulses(float cm) {
-  float pulsesPerCm = (float)ENCODER_PPR / (PI * WHEEL_DIAMETER_CM);
-  return (long)(cm * pulsesPerCm);
+  return (long)(cm * (ENCODER_PPR / (PI * WHEEL_DIAMETER_CM)));
 }
 
 void stopMotors() {
@@ -58,21 +43,16 @@ void stopMotors() {
 }
 
 // left!
-void turnLeft(int pwm) {
+void turnLeft(float turnAngle) {
   pos = 0;
-  integral = 0;
-  lastError = 0;
-
-  float arcLength = PI * WHEELBASE_CM * TURN_ANGLE_DEG / 360.0;
+  float arcLength = PI * WHEELBASE_CM * turnAngle / 360.0;
   long target = cmToPulses(arcLength);
 
   while (true) {
     error = target - pos;
     integral += error;
     float derivative = error - lastError;
-
-    float output = Kp * error + Ki * integral + Kd * derivative;
-    output = constrain(output, 0, 255);
+    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
 
     digitalWrite(IN1, LOW);
     digitalWrite(IN2, HIGH);
@@ -81,10 +61,41 @@ void turnLeft(int pwm) {
 
     analogWrite(ENA, output);
     analogWrite(ENB, output);
-    lastError = error;
 
+    lastError = error;
     if (abs(error) < 5) {
       stopMotors();
+      delay(500);
+      Serial.println("Turn complete!");
+      break;
+    }
+  }
+}
+
+// right!
+void turnRight(float turnAngle) {
+  pos = 0;
+  float arcLength = PI * WHEELBASE_CM * turnAngle / 360.0;
+  long target = cmToPulses(arcLength);
+
+  while (true) {
+    error = target + pos;
+    integral += error;
+    float derivative = error - lastError;
+    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
+
+    digitalWrite(IN1, HIGH);
+    digitalWrite(IN2, LOW);
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, HIGH);
+
+    analogWrite(ENA, output);
+    analogWrite(ENB, output);
+
+    lastError = error;
+    if (abs(error) < 5) {
+      stopMotors();
+      delay(500);
       Serial.println("Turn complete!");
       break;
     }
@@ -94,18 +105,13 @@ void turnLeft(int pwm) {
 // back!
 void backwardT(float TargetD) {
   pos = 0;
-  integral = 0;
-  lastError = 0;
-
   long target = cmToPulses(TargetD);
 
   while (true) {
     error = target - pos;
     integral += error;
     float derivative = error - lastError;
-
-    float output = Kp * error + Ki * integral + Kd * derivative;
-    output = constrain(output, 0, 255);
+    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
 
     digitalWrite(IN1, HIGH);
     digitalWrite(IN2, LOW);
@@ -114,10 +120,11 @@ void backwardT(float TargetD) {
 
     analogWrite(ENA, output);
     analogWrite(ENB, output);
-    lastError = error;
 
+    lastError = error;
     if (abs(error) < 5) {
       stopMotors();
+      delay(500);
       Serial.println("Reached backward distance!");
       break;
     }
@@ -127,18 +134,13 @@ void backwardT(float TargetD) {
 // forward!
 void forwardT(float TargetD) {
   pos = 0;
-  integral = 0;
-  lastError = 0;
-
   long target = cmToPulses(TargetD);
 
   while (true) {
-    error = target - pos;
+    error = target + pos;
     integral += error;
     float derivative = error - lastError;
-
-    float output = Kp * error + Ki * integral + Kd * derivative;
-    output = constrain(output, 0, 255);
+    float output = constrain(Kp * error + Ki * integral + Kd * derivative, 0, 255);
 
     digitalWrite(IN1, LOW);
     digitalWrite(IN2, HIGH);
@@ -147,10 +149,11 @@ void forwardT(float TargetD) {
 
     analogWrite(ENA, output);
     analogWrite(ENB, output);
-    lastError = error;
 
+    lastError = error;
     if (abs(error) < 5) {
       stopMotors();
+      delay(500);
       Serial.println("Reached forward distance!");
       break;
     }
@@ -160,6 +163,7 @@ void forwardT(float TargetD) {
 
 void setup() {
   Serial.begin(9600);
+
   pinMode(ENCA, INPUT_PULLUP);
   pinMode(ENCB, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(ENCA), readEncoder, RISING);
@@ -171,19 +175,23 @@ void setup() {
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
 
+  // Button
   pinMode(START_BUTTON, INPUT_PULLUP);
-  Serial.println("start Astrid!");
+
+  stopMotors();
+  Serial.println("Waiting for button press...");
 }
 
 
 void loop() {
-  // waiting for press
-  if (!runEnabled) {
-    if (digitalRead(START_BUTTON) == LOW) {
+
+// waiting for press
+    if (digitalRead(START_BUTTON) == LOW) {  // button pressed
       if (buttonPressTime == 0) buttonPressTime = millis();
-      if (millis() - buttonPressTime > debounceTime) {
+
+      if (millis() - buttonPressTime >= debounceTime) {
         runEnabled = true;
-        Serial.println("Button pressed! Starting robot...");
+        Serial.println("Button pressed! Running robot.");
       }
     } else {
       buttonPressTime = 0;
@@ -191,12 +199,10 @@ void loop() {
     return;
   }
 
-  // run sequnce
-  forwardT(30.0);
+// sequence
+  forwardT(150);
 
-  // make sure to stop
   while (true) {
     stopMotors();
-    delay(1000000000000000);
   }
 }
