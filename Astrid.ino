@@ -21,74 +21,56 @@ volatile long pos = 0;
 #define MPU_ADDR 0x68
 const float GYRO_LSB_PER_DEG = 131.0f;
 
-float yawWrapped = 0.0f;     
-double yawContinuous = 0.0;  // continuous integrated yaw for turns
-float gyroBiasZ = 0.0f;
+float yawWrapped = 0;
+double yawContinuous = 0; // continuous integrated yaw for turns
+float gyroBiasZ = 0;
 unsigned long lastGyroMillis = 0;
 
-// strongggg PID
-float headingKp = 9.81f;       // strong P
-float headingKi = 0.00f;
-float headingKd = 0.6f;      
+// heading PID
+float headingKp = 9.81f; // strong P
+float headingKd = 0.6f;
 const float CORRECTION_SCALE = 3.0f;
-int baseSpeed = 40;            // << lower PWM => slower
-float headingLastError = 0.0f;
+float headingLastError = 0;
 
-// turn PID
-float turnKp = 3.6f;
-float turnKi = 0.02f;
-float turnKd = 0.12f;
-const float PWM_SCALE = 1.0f;
+// speed / time PID
+float nominalBaseSpeed = 40;
+float baseSpeed = 40; // << lower PWM => slower
 
-// PWM limits for turning
-const int MIN_TURN_PWM = 20;
-const int MAX_TURN_PWM = 100;
-const float MIN_PWM_ERROR = 1.5f;
-const float TURN_DEADZONE = 1.5f;
-const int TURN_SETTLE_COUNT = 4;
-const unsigned long TURN_SETTLE_TIME_MS = 120;
-const unsigned long TURN_TIMEOUT_MS = 6000UL;
-const float TURN_SLOWDOWN_START = 25.0f;
+float timeKp = 1.2f;
+float timeKi = 0.35f;
+float timeKd = 0.15f;
 
-//wiggle
-float wigAmpStraightBasePWM = 100.0f; 
-float wigAmpTurnBasePWM     = 130.0f;  
-float wigFreqHz = 3.5f;               
-float wiggleScaleStraight = 1.0f;
-float wiggleScaleTurn = 1.0f;
-const int MAX_DRIVE_PWM = 120;
+float timeIntegral = 0;
+float lastTimeError = 0;
 
-// timing for run
-float linearSpeedAtBaseSpeedCmPerS = 5.5f; 
-float turnDegPerSecAtNominal = 60.0f;      // deg/s
+float minSpeed = 32;
+float maxSpeed = 58;
+
+// mission timing
+float missionTimeSec = 23.5f;
 unsigned long missionStartMs = 0;
-float desiredMissionTimeSeconds = 0.0f; 
-unsigned long lastPrint = 0;
 
-struct Segment {
-  char type; // 'f','b','r','l'
-  float value; // cm for f/b, degrees for r/l
-};
+// PWM limits
+const int MIN_DRIVE_PWM = 50;
+const int MAX_DRIVE_PWM = 200;
+
+// wiggle
+float wigAmpStraightBasePWM = 100;
+float wigAmpTurnBasePWM = 130;
+float wigFreqHz = 3.5f;
+
+// planned segments
+struct Segment { char type; float value; };
+
 Segment plannedSegments[] = {
-  {'f', 58.0f},
-  {'r', 90.0f},
-  {'f', 58.0f},
-  {'l', 90.0f},
-  {'f', 58.0f},
-  {'l', 90.0f},
-  {'f', 121.0f},
-  // {'r', 100.0f},
-
-    // {'b', 20.0f},
-    // {'l', 90.0f},
-    // {'f', 40.0f},
-    // {'r', 90.0f}
+  {'f',58},{'r',90},{'f',58},{'l',90},
+  {'f',58},{'l',90},{'f',121}
 };
 const int numPlannedSegments = sizeof(plannedSegments)/sizeof(plannedSegments[0]);
 
+// helpers
 void readEncoder() {
-  int b = digitalRead(ENCB);
-  pos += (b > 0) ? 1 : -1;
+  pos += digitalRead(ENCB) ? 1 : -1;
 }
 
 long cmToPulses(float cm) {
@@ -96,360 +78,165 @@ long cmToPulses(float cm) {
 }
 
 void stopMotors() {
-  analogWrite(ENA, 0);
-  analogWrite(ENB, 0);
-  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+  analogWrite(ENA,0); analogWrite(ENB,0);
+  digitalWrite(IN1,LOW); digitalWrite(IN2,LOW);
+  digitalWrite(IN3,LOW); digitalWrite(IN4,LOW);
 }
 
-
-void mpuWrite(byte reg, byte val) {
+// MPU6050 helpers
+void mpuWrite(byte r, byte v) {
   Wire.beginTransmission(MPU_ADDR);
-  Wire.write(reg);
-  Wire.write(val);
+  Wire.write(r); Wire.write(v);
   Wire.endTransmission();
 }
+
 int16_t readRawGyroZ() {
   Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x47); // GYRO_ZOUT_H
+  Wire.write(0x47); 
   Wire.endTransmission(false);
-  Wire.requestFrom(MPU_ADDR, (uint8_t)2);
-  while (Wire.available() < 2);
-  return (Wire.read() << 8) | Wire.read();
+  Wire.requestFrom(MPU_ADDR,2);
+  while(Wire.available()<2);
+  return (Wire.read()<<8)|Wire.read();
 }
+
 void mpuInit() {
   Wire.begin();
-  delay(50);
-  mpuWrite(0x6B, 0x00); 
-  delay(50);
-  mpuWrite(0x1B, 0x00); 
-  mpuWrite(0x1C, 0x00); // accel config
-  delay(50);
+  mpuWrite(0x6B,0); // wake
+  mpuWrite(0x1B,0); // gyro config
 }
 
 void calibrateGyroBias() {
-  Serial.println("Calibrating gyro bias...stay still!");
-  const int samples = 500;
-  long sumRaw = 0;
-  for (int i = 0; i < samples; ++i) {
-    sumRaw += (long)readRawGyroZ();
-    delay(5);
-  }
-  gyroBiasZ = ((float)sumRaw / (float)samples) / GYRO_LSB_PER_DEG;
-  Serial.print("gyroBiasZ (deg/s) = ");
-  Serial.println(gyroBiasZ, 6);
-  yawWrapped = 0.0f;
-  yawContinuous = 0.0;
-  lastGyroMillis = millis();
-  Serial.println("Calibration complete.");
+  long sum=0;
+  for(int i=0;i<500;i++){ sum+=readRawGyroZ(); delay(5); }
+  gyroBiasZ = (sum/500.0f)/GYRO_LSB_PER_DEG;
+  yawWrapped=0; yawContinuous=0;
+  lastGyroMillis=millis();
 }
 
-void updateGyroIntegration() {
-  unsigned long now = millis();
-  float dt = (now - lastGyroMillis) * 0.001f;
-  if (dt <= 0) dt = 0.001f;
-  int16_t gzRaw = readRawGyroZ();
-  float gzDps = ((float)gzRaw) / GYRO_LSB_PER_DEG;
-  float gzCorrected = gzDps - gyroBiasZ;
-  yawContinuous += (double)gzCorrected * (double)dt;
-  yawWrapped += gzCorrected * dt;
-  if (yawWrapped > 180.0f) yawWrapped -= 360.0f;
-  if (yawWrapped < -180.0f) yawWrapped += 360.0f;
-  lastGyroMillis = now;
+void updateGyro() {
+  unsigned long now=millis();
+  float dt=(now-lastGyroMillis)*0.001f;
+  if(dt<=0)dt=0.001f;
+  float gz=readRawGyroZ()/GYRO_LSB_PER_DEG-gyroBiasZ;
+  yawContinuous+=gz*dt;
+  yawWrapped+=gz*dt;
+  if(yawWrapped>180)yawWrapped-=360;
+  if(yawWrapped<-180)yawWrapped+=360;
+  lastGyroMillis=now;
 }
 
-float angleErrorWrapped(float target, float current) {
-  float err = target - current;
-  while (err > 180.0f) err -= 360.0f;
-  while (err <= -180.0f) err += 360.0f;
-  return err;
+// time PID
+void updateTimePID() {
+  float elapsed=(millis()-missionStartMs)*0.001f;
+  float expected = elapsed * (missionTimeSec / missionTimeSec);
+  float error = expected - elapsed;
+
+  timeIntegral += error * 0.02f;
+  timeIntegral = constrain(timeIntegral,-2,2);
+
+  float derivative = (error - lastTimeError)/0.02f;
+  lastTimeError = error;
+
+  float correction = timeKp*error + timeKi*timeIntegral + timeKd*derivative;
+
+  baseSpeed = constrain(nominalBaseSpeed + correction, minSpeed, maxSpeed);
 }
 
-float estimateSegmentTimeSeconds(const Segment &s) {
-  if (s.type == 'f' || s.type == 'b') {
-    float cm = fabs(s.value);
-    return cm / linearSpeedAtBaseSpeedCmPerS;
-  } else {
-    float deg = fabs(s.value);
-    return deg / turnDegPerSecAtNominal;
-  }
-}
-
-float estimateRemainingNominalSeconds(int fromIndex) {
-  float sum = 0.0f;
-  for (int i = fromIndex; i < numPlannedSegments; ++i) sum += estimateSegmentTimeSeconds(plannedSegments[i]);
-  return sum;
-}
-
-void updateWiggleScalesRemaining(int fromIndex) {
-  if (desiredMissionTimeSeconds <= 0.0f) {
-    wiggleScaleStraight = 1.0f;
-    wiggleScaleTurn = 1.0f;
-    return;
-  }
-  unsigned long elapsedMs = millis() - missionStartMs;
-  float remainingTargetSec = 0.0f;
-  if (elapsedMs < (unsigned long)(desiredMissionTimeSeconds * 1000.0f)) {
-    remainingTargetSec = desiredMissionTimeSeconds - (elapsedMs / 1000.0f);
-  } else remainingTargetSec = 0.0f;
-
-  float remainingNominalSec = estimateRemainingNominalSeconds(fromIndex);
-  if (remainingNominalSec < 0.001f) {
-    wiggleScaleStraight = 1.0f;
-    wiggleScaleTurn = 1.0f;
-    return;
-  }
-
-  float ratio = remainingTargetSec / remainingNominalSec;
-  ratio = constrain(ratio, 0.25f, 6.0f);
-
-  wiggleScaleStraight = ratio;
-  wiggleScaleTurn = ratio * 0.95f;
-
-  if (millis() - lastPrint > 200) {
-    // Serial.print("wiggle ratio="); Serial.print(ratio, 3);
-    // Serial.print(" straightScale="); Serial.print(wiggleScaleStraight, 3);
-    // Serial.print(" turnScale="); Serial.println(wiggleScaleTurn, 3);
-    lastPrint = millis();
-  }
+// motion functions
+float angleErr(float t,float c){
+  float e=t-c;
+  while(e>180)e-=360;
+  while(e<-180)e+=360;
+  return e;
 }
 
 void f(float cm) {
-  pos = 0;
-  headingLastError = 0.0f;
-  long target = cmToPulses(cm);
-  updateGyroIntegration();
-  float targetHeading = yawWrapped;
-  unsigned long lastLoop = millis();
+  pos=0;
+  updateGyro();
+  float targetHeading=yawWrapped;
+  unsigned long last=millis();
 
-  while (abs(pos) < target) {
-    updateGyroIntegration();
-    unsigned long now = millis();
-    float dt = (now - lastLoop) * 0.001f;
-    if (dt <= 0) dt = 0.001f;
-    lastLoop = now;
+  while(abs(pos)<cmToPulses(cm)){
+    updateGyro();
+    updateTimePID();
 
-    float err = angleErrorWrapped(targetHeading, yawWrapped);
-    if (abs(err) < 0.04) err = 0;
-    float derivative = (err - headingLastError) / dt;
-    float integralH;
-    integralH += err * dt;
-    float corrPWM = (headingKp * err + headingKd * derivative + headingKi * integralH) * CORRECTION_SCALE;
-    Serial.println(err, 6);
+    float dt=(millis()-last)*0.001f;
+    last=millis();
 
-    float wigReduction = 1.0f - min(fabs(err) / 18.0f, 1.0f);
-    float wigAmpPWM = wigAmpStraightBasePWM * wiggleScaleStraight * wigReduction;
-    float wig = sinf((float)now * 0.001f * wigFreqHz * 2.0f * PI) * wigAmpPWM;
+    float err=angleErr(targetHeading,yawWrapped);
+    float d=(err-headingLastError)/dt;
+    float corr=(headingKp*err+headingKd*d)*CORRECTION_SCALE;
 
-    int leftPWM = constrain((int)round(baseSpeed - corrPWM + wig), 12, MAX_DRIVE_PWM);
-    int rightPWM = constrain((int)round(baseSpeed + corrPWM - wig), 12, MAX_DRIVE_PWM);
+    float wig=sin(millis()*0.001f*wigFreqHz*TWO_PI)*wigAmpStraightBasePWM;
 
-    digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
-    digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
-    analogWrite(ENA, leftPWM);
-    analogWrite(ENB, rightPWM);
+    int l=constrain(baseSpeed-corr+wig,MIN_DRIVE_PWM,MAX_DRIVE_PWM);
+    int r=constrain(baseSpeed+corr-wig,MIN_DRIVE_PWM,MAX_DRIVE_PWM);
 
-    headingLastError = err;
+    digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH);
+    digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH);
+    analogWrite(ENA,l); analogWrite(ENB,r);
+
+    headingLastError=err;
     delay(7);
   }
-
-  stopMotors();
-  delay(200);
+  stopMotors(); delay(200);
 }
 
-void b(float cm) {
-  pos = 0;
-  headingLastError = 0.0f;
-  long target = cmToPulses(cm);
-  updateGyroIntegration();
-  float targetHeading = yawWrapped;
-  unsigned long lastLoop = millis();
+void turn(float deg){
+  updateGyro();
+  double start=yawContinuous;
+  while(fabs(yawContinuous-start)<fabs(deg)){
+    updateGyro();
+    updateTimePID();
 
-  while (abs(pos) < target) {
-    updateGyroIntegration();
-    unsigned long now = millis();
-    float dt = (now - lastLoop) * 0.001f;
-    if (dt <= 0) dt = 0.001f;
-    lastLoop = now;
-
-    float err = angleErrorWrapped(targetHeading, yawWrapped);
-    float derivative = (err - headingLastError) / dt;
-    float corrPWM = (headingKp * err + headingKd * derivative) * CORRECTION_SCALE;
-
-    float wigReduction = 1.0f - min(fabs(err) / 18.0f, 1.0f);
-    float wigAmpPWM = wigAmpStraightBasePWM * wiggleScaleStraight * wigReduction;
-    float wig = sinf((float)now * 0.001f * wigFreqHz * 2.0f * PI) * wigAmpPWM;
-
-    int leftPWM = constrain((int)round(baseSpeed + corrPWM + wig), 12, MAX_DRIVE_PWM);
-    int rightPWM = constrain((int)round(baseSpeed - corrPWM - wig), 12, MAX_DRIVE_PWM);
-
-    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-    analogWrite(ENA, leftPWM);
-    analogWrite(ENB, rightPWM);
-
-    headingLastError = err;
+    int pwm=constrain(baseSpeed,50,120);
+    if(deg>0){
+      digitalWrite(IN1,HIGH); digitalWrite(IN2,LOW);
+      digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH);
+    }else{
+      digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH);
+      digitalWrite(IN3,HIGH); digitalWrite(IN4,LOW);
+    }
+    analogWrite(ENA,pwm);
+    analogWrite(ENB,pwm);
     delay(7);
   }
-  stopMotors();
-  delay(150);
+  stopMotors(); delay(200);
 }
 
-void turnToDelta(float deltaDeg) {
-  updateGyroIntegration();
-  double startYaw = yawContinuous;
-  double targetYaw = startYaw + (double)deltaDeg;
-  float integral = 0.0f;
-  float lastError = 0.0f;
-  unsigned long startTimeTurn = millis();
-  unsigned long lastLoop = millis();
+void l(){turn(90);}
+void r(){turn(-90);}
 
-  while (true) {
-    updateGyroIntegration();
-    double error = targetYaw - yawContinuous;
-    if (millis() - startTimeTurn > TURN_TIMEOUT_MS) break;
-
-    unsigned long now = millis();
-    float dt = (now - lastLoop) * 0.001f;
-    if (dt <= 0) dt = 0.001f;
-    lastLoop = now;
-
-    if (fabs(error) < 15.0f) integral += (float)error * dt; else integral = 0.0f;
-    float derivative = ((float)error - lastError) / dt;
-    float out = turnKp * (float)error + turnKi * integral + turnKd * derivative;
-    lastError = (float)error;
-
-    float pwm = fabs(out) * PWM_SCALE;
-    double turnedSoFar = fabs(yawContinuous - startYaw);
-    if (turnedSoFar >= TURN_SLOWDOWN_START) pwm *= 0.45f;
-
-    pwm = constrain(pwm, (float)MIN_TURN_PWM, (float)MAX_TURN_PWM);
-
-    float wigAmpPWM = wigAmpTurnBasePWM * wiggleScaleTurn;
-    float wig = sinf((float)now * 0.001f * wigFreqHz * 2.0f * PI) * wigAmpPWM;
-    wig *= 1.0f - min(fabs(error) / 30.0f, 0.95f);
-
-    int leftPWM = constrain((int)round(pwm + wig), 12, MAX_DRIVE_PWM);
-    int rightPWM = constrain((int)round(pwm - wig), 12, MAX_DRIVE_PWM);
-
-    if (out > 0.0f) {
-      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-      digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
-    } else {
-      digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
-      digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-    }
-
-    analogWrite(ENA, leftPWM);
-    analogWrite(ENB, rightPWM);
-
-    if (fabs(error) < TURN_DEADZONE) {
-      unsigned long settleStart = millis();
-      while (millis() - settleStart < TURN_SETTLE_TIME_MS) {
-        updateGyroIntegration();
-        unsigned long now2 = millis();
-        float wig2 = sinf((float)now2 * 0.001f * wigFreqHz * 2.0f * PI) * (wigAmpPWM * 0.15f);
-        int l = constrain((int)round((pwm * 0.2f) + wig2), 12, MAX_DRIVE_PWM);
-        int r = constrain((int)round((pwm * 0.2f) - wig2), 12, MAX_DRIVE_PWM);
-
-        if (out > 0.0f) {
-          digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-          digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
-        } else {
-          digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
-          digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-        }
-        analogWrite(ENA, l);
-        analogWrite(ENB, r);
-        delay(10);
-      }
-      break;
-    }
-    delay(7);
+// mission execution
+void runMission(){
+  missionStartMs=millis();
+  for(int i=0;i<numPlannedSegments;i++){
+    if(plannedSegments[i].type=='f')f(plannedSegments[i].value);
+    if(plannedSegments[i].type=='l')l();
+    if(plannedSegments[i].type=='r')r();
   }
-  stopMotors();
-  delay(200);
 }
 
-void l() { turnToDelta(+90.0f); }
-void r() { turnToDelta(-90.0f); }
-
-// Not allowed according to the rulebook oops...proof of concept!
-void wiggleHoldUntilMissionTime() {
-  unsigned long nowMs = millis();
-  unsigned long endMs = missionStartMs + (unsigned long)(desiredMissionTimeSeconds * 1000.0f);
-  while (millis() < endMs) {
-    unsigned long t = millis();
-    float holdAmp = min(80.0f, wigAmpTurnBasePWM * 0.5f * wiggleScaleTurn);
-    float wig = sinf((float)t * 0.001f * wigFreqHz * 2.0f * PI) * holdAmp;
-    int l = constrain((int)round(abs(wig)), 12, MAX_DRIVE_PWM);
-    int r = constrain((int)round(abs(wig)), 12, MAX_DRIVE_PWM);
-    if (wig >= 0) {
-      digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
-      digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
-      analogWrite(ENA, l);
-      analogWrite(ENB, r);
-    } else {
-      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-      digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
-      analogWrite(ENA, l);
-      analogWrite(ENB, r);
-    }
-    delay(15);
-  }
-  stopMotors();
-}
-
-
-void missionTime(float seconds) {
-  if (seconds < 0.05f) seconds = 0.05f;
-  desiredMissionTimeSeconds = seconds;
-}
-
-void runMission() {
-  missionStartMs = millis();
-  for (int i = 0; i < numPlannedSegments; ++i) {
-    updateWiggleScalesRemaining(i);
-    if (plannedSegments[i].type == 'f') f(plannedSegments[i].value);
-    else if (plannedSegments[i].type == 'b') b(plannedSegments[i].value);
-    else if (plannedSegments[i].type == 'r') r();
-    else if (plannedSegments[i].type == 'l') l();
-  }
-  float elapsedSec = (millis() - missionStartMs) * 0.001f;
-  if (desiredMissionTimeSeconds > elapsedSec + 0.010f) wiggleHoldUntilMissionTime();
-}
-
-void setup() {
+// setup and loop
+void setup(){
   Serial.begin(9600);
-  delay(200);
-  pinMode(ENCA, INPUT_PULLUP);
-  pinMode(ENCB, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(ENCA), readEncoder, RISING);
-  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
-  pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
-  pinMode(START_BUTTON, INPUT_PULLUP);
+  pinMode(ENCA,INPUT_PULLUP);
+  pinMode(ENCB,INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENCA),readEncoder,RISING);
+
+  pinMode(ENA,OUTPUT); pinMode(IN1,OUTPUT); pinMode(IN2,OUTPUT);
+  pinMode(ENB,OUTPUT); pinMode(IN3,OUTPUT); pinMode(IN4,OUTPUT);
+  pinMode(START_BUTTON,INPUT_PULLUP);
+
   stopMotors();
   mpuInit();
-  delay(50);
   calibrateGyroBias();
-  missionTime(23.5f); // target time
 }
 
-void loop() {
-  static bool runEnabled = false;
-  static bool lastButtonStateLocal = HIGH;
-  bool buttonState = digitalRead(START_BUTTON);
-  if (!runEnabled && lastButtonStateLocal == HIGH && buttonState == LOW) {
-    runEnabled = true;
-    delay(120);
-  }
-  lastButtonStateLocal = buttonState;
-  if (!runEnabled) return;
-
-  runMission();
-
-  while (true) {
-    stopMotors();
-    delay(500);
+void loop(){
+  static bool go=false;
+  if(!go && digitalRead(START_BUTTON)==LOW){
+    go=true; delay(300);
+    runMission();
   }
 }
