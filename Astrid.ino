@@ -31,7 +31,7 @@ float headingKp = 9.81f; // strong P
 float headingKi = 0.00f;
 float headingKd = 0.6f;
 const float CORRECTION_SCALE = 3.0f;
-int baseSpeedNominal = 25; // anchor PWM
+int baseSpeedNominal = 35; // anchor PWM
 float headingLastError = 0.0f;
 
 // PWM limits
@@ -44,7 +44,7 @@ float turnKi = 0.02f;
 float turnKd = 0.12f;
 const float PWM_SCALE = 1.0f;
 const int MIN_TURN_PWM = 30;
-const int MAX_TURN_PWM = 60;
+const int MAX_TURN_PWM = 50;
 const float TURN_DEADZONE = 1.5f;
 const unsigned long TURN_TIMEOUT_MS = 6000UL;
 const float TURN_SLOWDOWN_START = 25.0f;
@@ -70,7 +70,14 @@ struct Segment {
 };
 
 Segment plannedSegments[] = {
-  {'f', 58.0f}, {'l', 90.0f}, {'f', 25.0f}, {'b', 25.0f}, {'r', 90.0f}
+  {'f', 93.0f},
+  {'r', 90.0f},
+  {'f', 61.0f},
+  {'b', 189.0f},
+  {'r', 90.0f},
+  {'f', 61.0f},
+  {'r', 90.0f},
+  {'f', 61.0f}
 };
 const int numPlannedSegments = sizeof(plannedSegments)/sizeof(plannedSegments[0]);
 
@@ -115,6 +122,7 @@ int getDynamicBaseSpeed(long currentPos) {
   return constrain(dynamicPWM, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
 }
 
+// helpers
 void readEncoder() {
   int b = digitalRead(ENCB);
   pos += (b > 0) ? 1 : -1;
@@ -153,6 +161,7 @@ float angleErrorWrapped(float target, float current) {
   return err;
 }
 
+// motion functions
 void f(float cm) {
   pos = 0;
   headingLastError = 0.0f;
@@ -286,6 +295,7 @@ void turnToDelta(float deltaDeg) {
 void l() { turnToDelta(+90.0f); }
 void r() { turnToDelta(-90.0f); }
 
+// mission execution
 void missionTime(float seconds) {
   desiredMissionTimeSeconds = max(seconds, 0.05f);
 }
@@ -308,7 +318,7 @@ void runMission() {
   Serial.print("TARGET WAS: "); Serial.print(desiredMissionTimeSeconds); Serial.println(" seconds");
 }
 
-
+// setup and loop
 void setup() {
   Serial.begin(9600);
   pinMode(ENCA, INPUT_PULLUP); pinMode(ENCB, INPUT_PULLUP);
@@ -333,7 +343,7 @@ void setup() {
   lastGyroMillis = millis();
 
   calculateTotalMissionDistance();
-  missionTime(40.0f); // target time
+  missionTime(23.3f); // target mission time
 }
 
 void loop() {
