@@ -16,6 +16,7 @@
 volatile long pos = 0;
 #define WHEEL_DIAMETER_CM 5.08f
 #define ENCODER_PPR 400
+#define CM_PER_PULSE (PI * WHEEL_DIAMETER_CM / ENCODER_PPR)
 
 // gyroscope!
 #define MPU_ADDR 0x68
@@ -28,45 +29,39 @@ unsigned long lastGyroMillis = 0;
 
 // heading PID
 float headingKp = 9.81f; // strong P
-float headingKd = 0.6f;
+float headingKd = 0.5f;
 const float CORRECTION_SCALE = 3.0f;
 float headingLastError = 0;
 
-// speed / time PID
-float nominalBaseSpeed = 40;
-float baseSpeed = 40; // << lower PWM => slower
-
-float timeKp = 1.2f;
-float timeKi = 0.35f;
-float timeKd = 0.15f;
-
-float timeIntegral = 0;
-float lastTimeError = 0;
-
-float minSpeed = 32;
-float maxSpeed = 58;
-
-// mission timing
-float missionTimeSec = 23.5f;
-unsigned long missionStartMs = 0;
+// velocity targets
+float TARGET_LINEAR_CM_S = 6.0f;
+float TARGET_TURN_DEG_S  = 65.0f;
 
 // PWM limits
-const int MIN_DRIVE_PWM = 50;
-const int MAX_DRIVE_PWM = 200;
+const int MIN_DRIVE_PWM = 45;
+const int MAX_DRIVE_PWM = 160;
 
 // wiggle
-float wigAmpStraightBasePWM = 100;
-float wigAmpTurnBasePWM = 130;
+float wigAmpStraightPWM = 90;
+float wigAmpTurnPWM = 110;
 float wigFreqHz = 3.5f;
 
 // planned segments
 struct Segment { char type; float value; };
-
+float torr = 39.0f;
 Segment plannedSegments[] = {
-  {'f',58},{'r',90},{'f',58},{'l',90},
-  {'f',58},{'l',90},{'f',121}
+  {'f', 58.0f},
+  {'l', 90.0f},
+  {'f', 25.0f},
+  {'f', 25.0f},
+  {'r', 90.0f},
+  {'f', 58.0f},
+  {'l', 90.0f},
+  {'f', 58.0f},
+  {'l', 90.0f},
+  {'f', 121.0f},
 };
-const int numPlannedSegments = sizeof(plannedSegments)/sizeof(plannedSegments[0]);
+const int numSegments = sizeof(plannedSegments)/sizeof(plannedSegments[0]);
 
 // helpers
 void readEncoder() {
@@ -74,7 +69,7 @@ void readEncoder() {
 }
 
 long cmToPulses(float cm) {
-  return (long)(cm * (ENCODER_PPR / (PI * WHEEL_DIAMETER_CM)));
+  return (long)(cm / CM_PER_PULSE);
 }
 
 void stopMotors() {
@@ -92,7 +87,7 @@ void mpuWrite(byte r, byte v) {
 
 int16_t readRawGyroZ() {
   Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x47); 
+  Wire.write(0x47); // GYRO_ZOUT_H
   Wire.endTransmission(false);
   Wire.requestFrom(MPU_ADDR,2);
   while(Wire.available()<2);
@@ -125,23 +120,6 @@ void updateGyro() {
   lastGyroMillis=now;
 }
 
-// time PID
-void updateTimePID() {
-  float elapsed=(millis()-missionStartMs)*0.001f;
-  float expected = elapsed * (missionTimeSec / missionTimeSec);
-  float error = expected - elapsed;
-
-  timeIntegral += error * 0.02f;
-  timeIntegral = constrain(timeIntegral,-2,2);
-
-  float derivative = (error - lastTimeError)/0.02f;
-  lastTimeError = error;
-
-  float correction = timeKp*error + timeKi*timeIntegral + timeKd*derivative;
-
-  baseSpeed = constrain(nominalBaseSpeed + correction, minSpeed, maxSpeed);
-}
-
 // motion functions
 float angleErr(float t,float c){
   float e=t-c;
@@ -150,46 +128,69 @@ float angleErr(float t,float c){
   return e;
 }
 
+// forward motion with velocity control
 void f(float cm) {
   pos=0;
   updateGyro();
   float targetHeading=yawWrapped;
   unsigned long last=millis();
+  float pwm=70;
 
   while(abs(pos)<cmToPulses(cm)){
     updateGyro();
-    updateTimePID();
 
-    float dt=(millis()-last)*0.001f;
-    last=millis();
+    unsigned long now=millis();
+    float dt=(now-last)*0.001f;
+    last=now;
+
+    float cmMoved = abs(pos) * CM_PER_PULSE;
+    float speed = cmMoved / max(0.001f, dt);
+
+    // velocity P-control
+    float velError = TARGET_LINEAR_CM_S - speed;
+    pwm += velError * 6.0f;
+
+    pwm = constrain(pwm, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
 
     float err=angleErr(targetHeading,yawWrapped);
     float d=(err-headingLastError)/dt;
     float corr=(headingKp*err+headingKd*d)*CORRECTION_SCALE;
 
-    float wig=sin(millis()*0.001f*wigFreqHz*TWO_PI)*wigAmpStraightBasePWM;
+    float wig=sin(millis()*0.001f*wigFreqHz*TWO_PI)*wigAmpStraightPWM;
 
-    int l=constrain(baseSpeed-corr+wig,MIN_DRIVE_PWM,MAX_DRIVE_PWM);
-    int r=constrain(baseSpeed+corr-wig,MIN_DRIVE_PWM,MAX_DRIVE_PWM);
+    int l=pwm-corr+wig;
+    int r=pwm+corr-wig;
 
-    digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH);
-    digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH);
-    analogWrite(ENA,l); analogWrite(ENB,r);
+    digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH); // forward
+    digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH); // forward
+    analogWrite(ENA,constrain(l,MIN_DRIVE_PWM,MAX_DRIVE_PWM));
+    analogWrite(ENB,constrain(r,MIN_DRIVE_PWM,MAX_DRIVE_PWM));
 
     headingLastError=err;
     delay(7);
   }
-  stopMotors(); delay(200);
+  stopMotors(); delay(150);
 }
 
+// turn motion with rate control
 void turn(float deg){
   updateGyro();
   double start=yawContinuous;
+  float pwm=65;
+  unsigned long last=millis();
+
   while(fabs(yawContinuous-start)<fabs(deg)){
     updateGyro();
-    updateTimePID();
+    unsigned long now=millis();
+    float dt=(now-last)*0.001f;
+    last=now;
 
-    int pwm=constrain(baseSpeed,50,120);
+    float rate = abs((yawContinuous-start)/max(0.001f,dt));
+    float err = TARGET_TURN_DEG_S - rate;
+
+    pwm += err * 2.2f;
+    pwm = constrain(pwm, 45, 110);
+
     if(deg>0){
       digitalWrite(IN1,HIGH); digitalWrite(IN2,LOW);
       digitalWrite(IN3,LOW); digitalWrite(IN4,HIGH);
@@ -197,46 +198,6 @@ void turn(float deg){
       digitalWrite(IN1,LOW); digitalWrite(IN2,HIGH);
       digitalWrite(IN3,HIGH); digitalWrite(IN4,LOW);
     }
+
     analogWrite(ENA,pwm);
-    analogWrite(ENB,pwm);
-    delay(7);
-  }
-  stopMotors(); delay(200);
-}
-
-void l(){turn(90);}
-void r(){turn(-90);}
-
-// mission execution
-void runMission(){
-  missionStartMs=millis();
-  for(int i=0;i<numPlannedSegments;i++){
-    if(plannedSegments[i].type=='f')f(plannedSegments[i].value);
-    if(plannedSegments[i].type=='l')l();
-    if(plannedSegments[i].type=='r')r();
-  }
-}
-
-// setup and loop
-void setup(){
-  Serial.begin(9600);
-  pinMode(ENCA,INPUT_PULLUP);
-  pinMode(ENCB,INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(ENCA),readEncoder,RISING);
-
-  pinMode(ENA,OUTPUT); pinMode(IN1,OUTPUT); pinMode(IN2,OUTPUT);
-  pinMode(ENB,OUTPUT); pinMode(IN3,OUTPUT); pinMode(IN4,OUTPUT);
-  pinMode(START_BUTTON,INPUT_PULLUP);
-
-  stopMotors();
-  mpuInit();
-  calibrateGyroBias();
-}
-
-void loop(){
-  static bool go=false;
-  if(!go && digitalRead(START_BUTTON)==LOW){
-    go=true; delay(300);
-    runMission();
-  }
-}
+    analogWrite(ENB,
