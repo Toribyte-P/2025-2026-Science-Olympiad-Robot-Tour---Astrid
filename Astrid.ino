@@ -28,7 +28,7 @@ unsigned long lastGyroMillis = 0;
 float globalTargetHeading = 0.0f;
 
 // heading PID
-float headingKp = 12.0f;
+float headingKp = 16.0f; // strong P
 float headingKi = 0.25f;
 float headingKd = 0.90f;
 
@@ -38,7 +38,7 @@ float turnKi = 0.10f;
 float turnKd = 0.40f;
 
 // PWM limits
-const int CRUISE_SPEED_PWM = 150;
+const int CRUISE_SPEED_PWM = 200;
 const int MIN_DRIVE_PWM = 50;
 const int MAX_DRIVE_PWM = 220;
 const int MIN_TURN_PWM = 55;
@@ -49,26 +49,46 @@ const float TURN_DEADZONE = 1.5f;
 float wigAmp = 12.0f;
 float wigFreq = 5.0f;
 
-
 void readEncoder() {
   int b = digitalRead(ENCB);
   pos += (b > 0) ? 1 : -1;
 }
 
-void stopMotors() {
+void stopMotors(int durationMs = 50) {
   analogWrite(ENA, 0); analogWrite(ENB, 0);
   digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
   digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+
+  // keep integrating gyro during pause
+  unsigned long startPause = millis();
+  while (millis() - startPause < durationMs) {
+    updateGyro();
+    delay(5);
+  }
 }
 
 void updateGyro() {
   unsigned long now = millis();
   float dt = (now - lastGyroMillis) * 0.001f;
   if (dt <= 0) dt = 0.001f;
+
   Wire.beginTransmission(MPU_ADDR); Wire.write(0x47); Wire.endTransmission(false);
   Wire.requestFrom(MPU_ADDR, 2);
+
+  // skip incomplete I2C reads
+  if (Wire.available() < 2) {
+    lastGyroMillis = now;
+    return;
+  }
+
   int16_t gzRaw = (Wire.read() << 8) | Wire.read();
   float gz = (gzRaw / GYRO_LSB_PER_DEG) - gyroBiasZ;
+
+  if (fabs(gz) > 300.0f) {
+    lastGyroMillis = now;
+    return;
+  }
+
   yawWrapped += gz * dt;
   while (yawWrapped > 180.0f) yawWrapped -= 360.0f;
   while (yawWrapped <= -180.0f) yawWrapped += 360.0f;
@@ -82,7 +102,28 @@ float getAngleError(float target, float current) {
   return err;
 }
 
+void calibrateGyro() {
+  // let Astrid settle after button press
+  delay(300);
 
+  long sum = 0;
+  const int N = 800;
+  for (int i = 0; i < N; i++) {
+    Wire.beginTransmission(MPU_ADDR); Wire.write(0x47); Wire.endTransmission(false);
+    Wire.requestFrom(MPU_ADDR, 2);
+    if (Wire.available() >= 2) {
+      sum += (int16_t)((Wire.read() << 8) | Wire.read());
+    }
+    delay(2);
+  }
+  gyroBiasZ = (sum / (float)N) / GYRO_LSB_PER_DEG;
+
+  // reset heading reference at start of run
+  yawWrapped = 0.0f;
+  lastGyroMillis = millis();
+}
+
+// motion functions
 void drive(float cm, bool forward, bool isLastMove) {
   pos = 0;
   float integralH = 0, lastErr = 0;
@@ -197,56 +238,27 @@ void setup() {
   Wire.begin();
   Wire.beginTransmission(MPU_ADDR); Wire.write(0x6B); Wire.write(0x00); Wire.endTransmission();
 
-  // calibrate gyro bias
-  float sum = 0;
+  // initial rough calibration before run start
+  long sum = 0;
   for (int i = 0; i < 400; i++) {
     Wire.beginTransmission(MPU_ADDR); Wire.write(0x47); Wire.endTransmission(false);
     Wire.requestFrom(MPU_ADDR, 2);
-    sum += (int16_t)((Wire.read() << 8) | Wire.read());
+    if (Wire.available() >= 2) {
+      sum += (int16_t)((Wire.read() << 8) | Wire.read());
+    }
     delay(3);
   }
   gyroBiasZ = (sum / 400.0f) / GYRO_LSB_PER_DEG;
+  lastGyroMillis = millis();
 }
 
 void loop() {
   if (digitalRead(START_BUTTON) == LOW) {
-    delay(500);
+    calibrateGyro();
     globalTargetHeading = 0;
 
-    // mission path
-    move(29.0);
-    turn(-90.0);
-    move(61.0);
-    turn(90.0);
-    move(61.0);
-    turn(-90.0);
-    move(61.0);
-    turn(-90.0);
-    move(61.0);
-    move(-61.0);
-    turn(-90.0);
-    move(189.0);
-    turn(-90.0);
-    move(189.0);
-    move(-61.0);
-    turn(-90.0);
-    move(61.0);
-    turn(90.0);
-    move(61.0);
-    turn(90.0);
-    turn(90.0);
-    move(124.0);
-    move(-124.0);
-    turn(90.0);
-    move(124.0);
-    turn(-90.0);
-    move(61.0);
-    move(-61.0);
-    turn(-90.0);
-    move(61.0);
-    turn(90.0);
-    move(61.0, true);
+    move(200.0);
 
-    while(1) stopMotors();
+    while (1) stopMotors();
   }
 }
