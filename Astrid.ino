@@ -20,286 +20,237 @@ volatile long pos = 0;
 // gyroscope!
 #define MPU_ADDR 0x68
 const float GYRO_LSB_PER_DEG = 131.0f;
-
 float yawWrapped = 0.0f;
-double yawContinuous = 0.0; // continuous integrated yaw for turns
 float gyroBiasZ = 0.0f;
 unsigned long lastGyroMillis = 0;
 
-// heading PID
-float headingKp = 10.5f; // strong P
-float headingKi = 0.02f; // small integral for steady drift
-float headingKd = 0.8f;
-const float CORRECTION_SCALE = 8.0f;
-int baseSpeedNominal = 30; // anchor PWM
-float headingLastError = 0.0f;
-float integralH = 0.0f;
+// global navigation
+float globalTargetHeading = 0.0f;
 
-// PWM limits
-const int MIN_DRIVE_PWM = 35;
-const int MAX_DRIVE_PWM = 200;
+// heading PID
+float headingKp = 12.0f; // strong P
+float headingKi = 0.25f;
+float headingKd = 0.90f;
+float headingLastError = 0.0f;
 
 // turn PID
-float turnKp = 2.5f;
-float turnKi = 0.01f;
-float turnKd = 0.15f;
-const int MIN_TURN_PWM = 25;
-const int MAX_TURN_PWM = 45;
-const float TURN_DEADZONE = 0.8f;
-const unsigned long TURN_TIMEOUT_MS = 6000UL;
+float turnKp = 5.0f;
+float turnKi = 0.08f;
+float turnKd = 0.35f;
+
+// PWM limits
+const int MIN_TURN_PWM = 48;
+const int MAX_TURN_PWM = 95;
+const int MIN_DRIVE_PWM = 45;
+const int MAX_DRIVE_PWM = 200;
+const float TURN_DEADZONE = 1.2f;
 
 // wiggle
-float wigAmpStraightBasePWM = 90.0f;
-float wigFreqHz = 3.5f;
+float wigAmp = 22.0f;
+float wigFreq = 4.0f;
 
-// timing and distance
-float linearSpeedAtBaseSpeedCmPerS = 6.5f; // calibrated linear speed
-float totalMissionDistanceCm = 0.0f;
-float distanceFinishedSoFarCm = 0.0f;
+// mission timing and distance
 unsigned long missionStartMs = 0;
-float desiredMissionTimeSeconds = 0.0f;
-unsigned long lastPrint = 0;
-float currentMultiplier = 1.0f;
+float totalMissionDistanceCm = 764.0f;
+float distanceFinishedSoFarCm = 0.0f;
+float desiredMissionTimeSeconds = 23.3f;
 
-struct Segment {
-  char type; // 'f','b','r','l'
-  float value;
-};
-
-Segment plannedSegments[] = {
-  {'f', 61.0f},
-  {'r', 90.0f},
-  {'f', 61.0f},
-  {'b', 61.0f},
-  {'l', 90.0f},
-  {'f', 61.0f},
-  {'r', 90.0f},
-  {'f', 61.0f},
-  {'b', 61.0f},
-  {'r', 90.0f},
-  {'r', 90.0f}
-};
-const int numPlannedSegments = sizeof(plannedSegments)/sizeof(plannedSegments[0]);
-
-
-void calculateTotalMissionDistance() {
-  totalMissionDistanceCm = 0;
-  for (int i = 0; i < numPlannedSegments; ++i) {
-    if (plannedSegments[i].type == 'f' || plannedSegments[i].type == 'b') {
-      totalMissionDistanceCm += plannedSegments[i].value;
-    }
-  }
-}
-
-int getDynamicBaseSpeed(long currentPos) {
-  unsigned long now = millis();
-  float timeElapsed = (now - missionStartMs) * 0.001f;
-  float timeRemaining = desiredMissionTimeSeconds - timeElapsed;
-
-  float currentSegmentProgressCm = abs(currentPos) * (PI * WHEEL_DIAMETER_CM / ENCODER_PPR);
-  float totalTraveled = distanceFinishedSoFarCm + currentSegmentProgressCm;
-  float distanceRemaining = totalMissionDistanceCm - totalTraveled;
-
-  // safeguard if time is up or distance is done
-  if (timeRemaining <= 0.2f || distanceRemaining <= 0.0f) {
-    currentMultiplier = 0.5f;
-    return MIN_DRIVE_PWM;
-  }
-
-  // calculate required velocity and PWM multiplier
-  float vReq = distanceRemaining / timeRemaining;
-  currentMultiplier = vReq / linearSpeedAtBaseSpeedCmPerS;
-  int dynamicPWM = (int)(baseSpeedNominal * currentMultiplier);
-
-  if (now - lastPrint > 500) {
-    Serial.print("T-Minus: "); Serial.print(timeRemaining, 1);
-    Serial.print("s | PWM: "); Serial.println(dynamicPWM);
-    lastPrint = now;
-  }
-
-  return constrain(dynamicPWM, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
-}
-
-// helpers
 void readEncoder() {
   int b = digitalRead(ENCB);
   pos += (b > 0) ? 1 : -1;
 }
 
-long cmToPulses(float cm) {
-  return (long)(cm * (ENCODER_PPR / (PI * WHEEL_DIAMETER_CM)));
-}
-
-void stopMotors() {
+void stop() {
   analogWrite(ENA, 0); analogWrite(ENB, 0);
   digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
   digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
 }
 
-void updateGyroIntegration() {
+void updateGyro() {
   unsigned long now = millis();
   float dt = (now - lastGyroMillis) * 0.001f;
   if (dt <= 0) dt = 0.001f;
-  int16_t gzRaw;
   Wire.beginTransmission(MPU_ADDR); Wire.write(0x47); Wire.endTransmission(false);
-  Wire.requestFrom(MPU_ADDR, (uint8_t)2);
-  gzRaw = (Wire.read() << 8) | Wire.read();
-  float gzCorrected = (gzRaw / GYRO_LSB_PER_DEG) - gyroBiasZ;
-  yawContinuous += (double)gzCorrected * (double)dt;
-  yawWrapped += gzCorrected * dt;
-  if (yawWrapped > 180.0f) yawWrapped -= 360.0f;
-  if (yawWrapped < -180.0f) yawWrapped += 360.0f;
+  Wire.requestFrom(MPU_ADDR, 2);
+  int16_t gzRaw = (Wire.read() << 8) | Wire.read();
+  float gz = (gzRaw / GYRO_LSB_PER_DEG) - gyroBiasZ;
+  yawWrapped += gz * dt;
+  while (yawWrapped > 180.0f) yawWrapped -= 360.0f;
+  while (yawWrapped <= -180.0f) yawWrapped += 360.0f;
   lastGyroMillis = now;
 }
 
-float angleErrorWrapped(float target, float current) {
+float getAngleError(float target, float current) {
   float err = target - current;
   while (err > 180.0f) err -= 360.0f;
   while (err <= -180.0f) err += 360.0f;
   return err;
 }
 
-void f(float cm) {
-  pos = 0;
-  headingLastError = 0.0f;
-  integralH = 0.0f;
-  long target = cmToPulses(cm);
-  updateGyroIntegration();
-  float targetHeading = yawWrapped;
-  unsigned long lastLoop = millis();
+// speed controller
+int getDynamicSpeed(long currentTicks) {
+  float elapsed = (millis() - missionStartMs) * 0.001f;
+  float timeRem = desiredMissionTimeSeconds - elapsed;
+  float distDone = distanceFinishedSoFarCm + (abs(currentTicks) * (PI * WHEEL_DIAMETER_CM / ENCODER_PPR));
+  float distRem = totalMissionDistanceCm - distDone;
 
-  while (abs(pos) < target) {
-    updateGyroIntegration();
-    unsigned long now = millis();
-    float dt = (now - lastLoop) * 0.001f;
-    lastLoop = now;
-
-    int currentBaseSpeed = getDynamicBaseSpeed(pos);
-    float err = angleErrorWrapped(targetHeading, yawWrapped);
-
-    // straight PID
-    integralH += err * dt;
-    float derivative = (err - headingLastError) / dt;
-    float corrPWM = (headingKp * err + headingKi * integralH + headingKd * derivative) * CORRECTION_SCALE;
-
-    // scaled wiggle
-    float wigReduction = 1.0f - min(fabs(err) / 15.0f, 1.0f);
-    float scaledWig = wigAmpStraightBasePWM * currentMultiplier * wigReduction;
-    float wig = sinf((float)now * 0.001f * wigFreqHz * 2.0f * PI) * scaledWig;
-
-    int leftPWM  = constrain((int)round(currentBaseSpeed - corrPWM + wig), MIN_DRIVE_PWM, MAX_DRIVE_PWM);
-    int rightPWM = constrain((int)round(currentBaseSpeed + corrPWM - wig), MIN_DRIVE_PWM, MAX_DRIVE_PWM);
-
-    digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); // forward
-    digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH); // forward
-    analogWrite(ENA, leftPWM);
-    analogWrite(ENB, rightPWM);
-
-    headingLastError = err;
-    delay(7);
+  // switch to fixed sprint speed near end of distance or time
+  if (distRem < 150.0f || timeRem < 2.0f) {
+    return 60;
   }
-  stopMotors();
-  delay(200);
+
+  float vReq = distRem / timeRem;
+  return constrain((int)(40 * (vReq / 5.8f)), MIN_DRIVE_PWM, MAX_DRIVE_PWM);
 }
 
-void turnToDelta(float deltaDeg) {
-  unsigned long turnStartTime = millis();
-  updateGyroIntegration();
-  double targetYaw = yawContinuous + (double)deltaDeg;
-  float integral = 0.0f, lastError = 0.0f;
-  unsigned long startTimeTurn = millis(), lastLoop = millis();
 
-  while (true) {
-    updateGyroIntegration();
-    double error = targetYaw - yawContinuous;
-    if (millis() - startTimeTurn > TURN_TIMEOUT_MS) break;
+void drive(float cm, bool forward) {
+  pos = 0;
+  float integralH = 0;
+  float lastErr = 0;
+  long targetTicks = (long)(cm * (ENCODER_PPR / (PI * WHEEL_DIAMETER_CM)));
+  unsigned long lastLoop = millis();
 
+  while (abs(pos) < targetTicks) {
+    updateGyro();
     unsigned long now = millis();
     float dt = (now - lastLoop) * 0.001f;
+    if (dt <= 0) dt = 0.01f;
     lastLoop = now;
 
-    if (fabs(error) < 15.0f) integral += (float)error * dt;
-    float derivative = ((float)error - lastError) / dt;
-    float out = turnKp * (float)error + turnKi * integral + turnKd * derivative;
-    lastError = (float)error;
+    int baseSpeed = getDynamicSpeed(pos);
+    float err = getAngleError(globalTargetHeading, yawWrapped);
 
-    float pwm = constrain(fabs(out), (float)MIN_TURN_PWM, (float)MAX_TURN_PWM);
+    integralH = constrain(integralH + (err * dt), -15, 15);
+    float derivative = (err - lastErr) / dt;
+    float corr = (headingKp * err + headingKi * integralH + headingKd * derivative) * 4.0f;
 
-    if (out > 0.0f) {
-      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-      digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
+    float wiggle = sin(now * 0.001f * wigFreq * 2.0 * PI) * wigAmp;
+
+    int lp, rp;
+    if (forward) {
+      lp = constrain(baseSpeed - (int)corr + (int)wiggle, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
+      rp = constrain(baseSpeed + (int)corr - (int)wiggle, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
+      digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); // forward
+      digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH); // forward
     } else {
-      digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
+      lp = constrain(baseSpeed + (int)corr + (int)wiggle, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
+      rp = constrain(baseSpeed - (int)corr - (int)wiggle, MIN_DRIVE_PWM, MAX_DRIVE_PWM);
+      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW); // backward
+      digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW); // backward
+    }
+    analogWrite(ENA, lp); analogWrite(ENB, rp);
+    lastErr = err;
+    delay(10);
+  }
+  distanceFinishedSoFarCm += cm;
+  stop();
+  delay(100);
+}
+
+void turnToGlobal(float target) {
+  while (target <= -180.0f) target += 360.0f;
+  while (target > 180.0f) target -= 360.0f;
+  globalTargetHeading = target;
+
+  float integral = 0, lastErr = 0;
+  unsigned long start = millis();
+  unsigned long lastLoop = millis();
+
+  while (true) {
+    updateGyro();
+    float err = getAngleError(globalTargetHeading, yawWrapped);
+    unsigned long now = millis();
+    float dt = (now - lastLoop) * 0.001f;
+    if (dt <= 0) dt = 0.01f;
+    lastLoop = now;
+
+    if (fabs(err) < 15.0f) integral += err * dt;
+    float out = (turnKp * err) + (turnKi * integral) + (turnKd * (err - lastErr) / dt);
+    lastErr = err;
+
+    int pwm = constrain(fabs(out), MIN_TURN_PWM, MAX_TURN_PWM);
+
+    if (out > 0) { // left
+      digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+      digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+    } else { // right
+      digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
       digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
     }
-    analogWrite(ENA, (int)pwm);
-    analogWrite(ENB, (int)pwm);
+    analogWrite(ENA, pwm); analogWrite(ENB, pwm);
 
-    if (fabs(error) < TURN_DEADZONE) break;
-    delay(7);
+    if (fabs(err) < TURN_DEADZONE || (millis() - start > 2000)) break;
+    delay(10);
   }
 
   // short opposite pulse to curb spin momentum
-  if (deltaDeg > 0) {
-    digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
-    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+  if (getAngleError(globalTargetHeading, yawWrapped) > 0) {
+    digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
   } else {
-    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
-    digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW); digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
   }
-  analogWrite(ENA, 50); analogWrite(ENB, 50);
-  delay(40);
-
-  stopMotors();
-  missionStartMs += (millis() - turnStartTime);
-  delay(200);
+  analogWrite(ENA, 115); analogWrite(ENB, 115);
+  delay(45);
+  stop();
+  missionStartMs += (millis() - start);
+  delay(100);
 }
 
+void move(float dist) {
+  if (dist == 0) return;
+  drive(fabs(dist), (dist > 0));
+}
 
-void missionTime(float seconds) { desiredMissionTimeSeconds = max(seconds, 0.05f); }
-
-void runMission() {
-  Serial.println("--- MISSION START ---");
-  missionStartMs = millis();
-  distanceFinishedSoFarCm = 0;
-  for (int i = 0; i < numPlannedSegments; ++i) {
-    if (plannedSegments[i].type == 'f') f(plannedSegments[i].value);
-    else if (plannedSegments[i].type == 'l') turnToDelta(90.0f);
-    else if (plannedSegments[i].type == 'r') turnToDelta(-90.0f);
-  }
-  Serial.print("TOTAL TIME: "); Serial.println((millis() - missionStartMs) * 0.001f);
+void turn(float degrees) {
+  globalTargetHeading -= degrees;
+  turnToGlobal(globalTargetHeading);
 }
 
 
 void setup() {
-  Serial.begin(9600);
   pinMode(ENCA, INPUT_PULLUP); pinMode(ENCB, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(ENCA), readEncoder, RISING);
   pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
   pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
   pinMode(START_BUTTON, INPUT_PULLUP);
   Wire.begin();
-  delay(50);
   Wire.beginTransmission(MPU_ADDR); Wire.write(0x6B); Wire.write(0x00); Wire.endTransmission();
 
   // calibrate gyro bias
-  long sumRaw = 0;
-  for (int i = 0; i < 400; ++i) {
+  float sum = 0;
+  for (int i = 0; i < 400; i++) {
     Wire.beginTransmission(MPU_ADDR); Wire.write(0x47); Wire.endTransmission(false);
-    Wire.requestFrom(MPU_ADDR, (uint8_t)2);
-    sumRaw += (int16_t)((Wire.read() << 8) | Wire.read());
-    delay(4);
+    Wire.requestFrom(MPU_ADDR, 2);
+    sum += (int16_t)((Wire.read() << 8) | Wire.read());
+    delay(3);
   }
-  gyroBiasZ = ((float)sumRaw / 400.0f) / GYRO_LSB_PER_DEG;
-
-  calculateTotalMissionDistance();
-  missionTime(60.0f);
+  gyroBiasZ = (sum / 400.0f) / GYRO_LSB_PER_DEG;
 }
 
 void loop() {
   if (digitalRead(START_BUTTON) == LOW) {
-    delay(200);
-    runMission();
-    while(1) stopMotors();
+    delay(500);
+    missionStartMs = millis();
+    globalTargetHeading = 0;
+    distanceFinishedSoFarCm = 0;
+
+    // mission path
+    move(93.0);
+    turn(90.0);
+    move(61.0);
+    move(-189.0);
+    turn(90.0);
+    move(61.0);
+    turn(-90.0);
+    move(27.0);
+    move(-93.0);
+    turn(-90.0);
+    move(144.0);
+    turn(90.0);
+    move(61.0);
+    move(-61.0);
+
+    while(1) stop();
   }
 }
