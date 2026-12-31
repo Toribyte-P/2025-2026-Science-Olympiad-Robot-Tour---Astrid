@@ -28,39 +28,34 @@ unsigned long lastGyroMillis = 0;
 float globalTargetHeading = 0.0f;
 
 // heading PID
-float headingKp = 12.0f; // strong P
+float headingKp = 12.0f;
 float headingKi = 0.25f;
 float headingKd = 0.90f;
-float headingLastError = 0.0f;
 
 // turn PID
-float turnKp = 5.0f;
-float turnKi = 0.08f;
-float turnKd = 0.35f;
+float turnKp = 5.5f;
+float turnKi = 0.10f;
+float turnKd = 0.40f;
 
 // PWM limits
-const int MIN_TURN_PWM = 48;
-const int MAX_TURN_PWM = 95;
-const int MIN_DRIVE_PWM = 45;
-const int MAX_DRIVE_PWM = 200;
-const float TURN_DEADZONE = 1.2f;
+const int CRUISE_SPEED_PWM = 150;
+const int MIN_DRIVE_PWM = 50;
+const int MAX_DRIVE_PWM = 220;
+const int MIN_TURN_PWM = 55;
+const int MAX_TURN_PWM = 110;
+const float TURN_DEADZONE = 1.5f;
 
 // wiggle
-float wigAmp = 22.0f;
-float wigFreq = 4.0f;
+float wigAmp = 12.0f;
+float wigFreq = 5.0f;
 
-// mission timing and distance
-unsigned long missionStartMs = 0;
-float totalMissionDistanceCm = 764.0f;
-float distanceFinishedSoFarCm = 0.0f;
-float desiredMissionTimeSeconds = 23.3f;
 
 void readEncoder() {
   int b = digitalRead(ENCB);
   pos += (b > 0) ? 1 : -1;
 }
 
-void stop() {
+void stopMotors() {
   analogWrite(ENA, 0); analogWrite(ENB, 0);
   digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
   digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
@@ -87,27 +82,10 @@ float getAngleError(float target, float current) {
   return err;
 }
 
-// speed controller
-int getDynamicSpeed(long currentTicks) {
-  float elapsed = (millis() - missionStartMs) * 0.001f;
-  float timeRem = desiredMissionTimeSeconds - elapsed;
-  float distDone = distanceFinishedSoFarCm + (abs(currentTicks) * (PI * WHEEL_DIAMETER_CM / ENCODER_PPR));
-  float distRem = totalMissionDistanceCm - distDone;
 
-  // switch to fixed sprint speed near end of distance or time
-  if (distRem < 150.0f || timeRem < 2.0f) {
-    return 60;
-  }
-
-  float vReq = distRem / timeRem;
-  return constrain((int)(40 * (vReq / 5.8f)), MIN_DRIVE_PWM, MAX_DRIVE_PWM);
-}
-
-
-void drive(float cm, bool forward) {
+void drive(float cm, bool forward, bool isLastMove) {
   pos = 0;
-  float integralH = 0;
-  float lastErr = 0;
+  float integralH = 0, lastErr = 0;
   long targetTicks = (long)(cm * (ENCODER_PPR / (PI * WHEEL_DIAMETER_CM)));
   unsigned long lastLoop = millis();
 
@@ -118,13 +96,18 @@ void drive(float cm, bool forward) {
     if (dt <= 0) dt = 0.01f;
     lastLoop = now;
 
-    int baseSpeed = getDynamicSpeed(pos);
+    int baseSpeed = CRUISE_SPEED_PWM;
+
+    // slow down near end of final move
+    if (isLastMove) {
+      long ticksLeft = targetTicks - abs(pos);
+      float cmLeft = ticksLeft * (PI * WHEEL_DIAMETER_CM / ENCODER_PPR);
+      if (cmLeft < 18.0f) baseSpeed = 60;
+    }
+
     float err = getAngleError(globalTargetHeading, yawWrapped);
-
-    integralH = constrain(integralH + (err * dt), -15, 15);
-    float derivative = (err - lastErr) / dt;
-    float corr = (headingKp * err + headingKi * integralH + headingKd * derivative) * 4.0f;
-
+    integralH = constrain(integralH + (err * dt), -20, 20);
+    float corr = (headingKp * err + headingKi * integralH + headingKd * (err - lastErr) / dt) * 4.0f;
     float wiggle = sin(now * 0.001f * wigFreq * 2.0 * PI) * wigAmp;
 
     int lp, rp;
@@ -141,11 +124,10 @@ void drive(float cm, bool forward) {
     }
     analogWrite(ENA, lp); analogWrite(ENB, rp);
     lastErr = err;
-    delay(10);
+    delay(7);
   }
-  distanceFinishedSoFarCm += cm;
-  stop();
-  delay(100);
+  stopMotors();
+  delay(50);
 }
 
 void turnToGlobal(float target) {
@@ -180,26 +162,24 @@ void turnToGlobal(float target) {
     }
     analogWrite(ENA, pwm); analogWrite(ENB, pwm);
 
-    if (fabs(err) < TURN_DEADZONE || (millis() - start > 2000)) break;
-    delay(10);
+    if (fabs(err) < TURN_DEADZONE || (millis() - start > 1500)) break;
+    delay(7);
   }
 
-  // short opposite pulse to curb spin momentum
   if (getAngleError(globalTargetHeading, yawWrapped) > 0) {
     digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH); digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
   } else {
     digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW); digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
   }
-  analogWrite(ENA, 115); analogWrite(ENB, 115);
-  delay(45);
-  stop();
-  missionStartMs += (millis() - start);
-  delay(100);
+  analogWrite(ENA, 130); analogWrite(ENB, 130);
+  delay(40);
+  stopMotors();
+  delay(50);
 }
 
-void move(float dist) {
+void move(float dist, bool isLastMove = false) {
   if (dist == 0) return;
-  drive(fabs(dist), (dist > 0));
+  drive(fabs(dist), (dist > 0), isLastMove);
 }
 
 void turn(float degrees) {
@@ -231,26 +211,42 @@ void setup() {
 void loop() {
   if (digitalRead(START_BUTTON) == LOW) {
     delay(500);
-    missionStartMs = millis();
     globalTargetHeading = 0;
-    distanceFinishedSoFarCm = 0;
 
     // mission path
-    move(93.0);
-    turn(90.0);
+    move(29.0);
+    turn(-90.0);
     move(61.0);
-    move(-189.0);
     turn(90.0);
     move(61.0);
     turn(-90.0);
-    move(27.0);
-    move(-93.0);
+    move(61.0);
     turn(-90.0);
-    move(144.0);
-    turn(90.0);
     move(61.0);
     move(-61.0);
+    turn(-90.0);
+    move(189.0);
+    turn(-90.0);
+    move(189.0);
+    move(-61.0);
+    turn(-90.0);
+    move(61.0);
+    turn(90.0);
+    move(61.0);
+    turn(90.0);
+    turn(90.0);
+    move(124.0);
+    move(-124.0);
+    turn(90.0);
+    move(124.0);
+    turn(-90.0);
+    move(61.0);
+    move(-61.0);
+    turn(-90.0);
+    move(61.0);
+    turn(90.0);
+    move(61.0, true);
 
-    while(1) stop();
+    while(1) stopMotors();
   }
 }
