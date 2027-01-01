@@ -4,7 +4,12 @@
 # Astrid Robot
 Astrid was created for the Robot Tour event in the 2025-2026 Science Olympiad season. Therefore, Astrid is able to push bottles weighing between 80-100g and traverse a maze-like track autonomously with the sequence inputted beforehand.
 
+*Note: Code is run in Arduino IDE
+
 <img width="653" height="869" alt="image" src="https://github.com/user-attachments/assets/c1a60669-4858-41e5-837b-08892d2925c7" />
+
+
+https://github.com/user-attachments/assets/21ada552-fa52-4134-9b56-6a1329b55d20
 
 ## Bill of Materials
 
